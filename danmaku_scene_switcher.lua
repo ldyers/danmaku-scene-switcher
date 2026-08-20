@@ -111,7 +111,7 @@ local cfg = {
     monitor_dir     = "D:\\program\\FlyAiLive\\logs",
     file_pattern    = "*用户发言记录*.txt",
     poll_ms         = 500,
-    rescan_s        = 600,
+    rescan_s        = 5,
     default_scene   = DEFAULT_SCENE_NAME,
     switch_delay_s  = 3,        -- 3 秒切换延迟
     hold_s          = 180,      -- 180 秒后回默认
@@ -869,10 +869,14 @@ local function find_latest_log()
     return best
 end
 
--- 挂载监控文件：与 Python 原版一致，只处理挂监控之后新增的行（不回放历史弹幕）
-local function attach_file(path)
+local function attach_file(path, from_start)
     state.watch_path = path
     state.watch_offset = 0
+    if from_start then
+        -- 日志滚动切换：新文件里都是挂监控之后产生的弹幕，从头读，不丢切换窗口期内容
+        log("切换监控文件(从头读): " .. path)
+        return
+    end
     local attr = lfs_attr(path)
     if attr and attr.size then
         state.watch_offset = attr.size
@@ -884,16 +888,23 @@ local function attach_file(path)
 end
 
 -- 读取文件新增行（增量，按字节偏移）
+-- 只消费到最后一个完整换行符：写入一半的行（还没换行符）留在缓冲区下轮再读，
+-- 避免把半行当整行解析导致内容截断。
 local function read_new_lines(path, offset)
     local chunk, newoff = lfs_read_from(path, offset)
     if chunk == nil then return nil, offset end
     local lines = {}
-    if chunk ~= "" then
-        for line in (chunk .. "\n"):gmatch("(.-)\r?\n") do
-            if line ~= "" then lines[#lines + 1] = line end
-        end
+    -- 找到最后一个换行符的位置，只处理其前的完整行；
+    -- 没有换行符（半行写入中）则本轮不消费，偏移不动，下轮再读。
+    -- 基数用 newoff-#chunk（lfs_read_from 截断/轮转时可能已回退到 0 起读）
+    local last_nl = chunk:match(".*()\n") or 0
+    if last_nl == 0 then return lines, offset end
+    local base = newoff - #chunk
+    local complete = chunk:sub(1, last_nl)
+    for line in (complete .. "\n"):gmatch("(.-)\r?\n") do
+        if line ~= "" then lines[#lines + 1] = line end
     end
-    return lines, newoff
+    return lines, base + last_nl
 end
 
 -- ============================================================
@@ -957,15 +968,17 @@ function plugin_tick()
         end
     end
 
-    -- 3) 定期重扫目录（日志按日滚动，按创建时间挑最新）
+    -- 3) 定期重扫目录（日志按日滚动，按创建时间挑最新；间隔默认 5s，
+    --    滚动窗口期内漏掉的弹幕在切到新文件后从头读补回）
     if state.watch_path == nil or (cfg.rescan_s > 0 and now - state.last_rescan >= cfg.rescan_s) then
         state.last_rescan = now
         local latest = find_latest_log()
         if latest and latest ~= state.watch_path then
-            if state.watch_path then
-                log("切换监控文件: " .. tostring(state.watch_path) .. " -> " .. latest)
+            local is_rollover = (state.watch_path ~= nil)
+            if is_rollover then
+                log("日志已滚动: " .. tostring(state.watch_path) .. " -> " .. latest)
             end
-            attach_file(latest)
+            attach_file(latest, is_rollover)
         end
     end
 
@@ -1021,7 +1034,7 @@ function script_defaults(settings)
     data_set_d_string(settings, "monitor_dir", "D:\\program\\FlyAiLive\\logs")
     data_set_d_string(settings, "file_pattern", "*用户发言记录*.txt")
     data_set_d_int(settings, "poll_ms", 500)
-    data_set_d_int(settings, "rescan_s", 600)
+    data_set_d_int(settings, "rescan_s", 5)
     data_set_d_int(settings, "switch_delay_s", 3)
     data_set_d_int(settings, "hold_s", 180)
     data_set_d_bool(settings, "lock_on", true)
@@ -1093,7 +1106,7 @@ function script_properties()
     props_add_int(props, "hold_s", "锁定保持时间(秒, 到期回默认)", 5, 3600, 5)
     props_add_bool(props, "lock_on", "锁定期内忽略新弹幕命令")
     props_add_int(props, "poll_ms", "轮询间隔(毫秒)", 100, 5000, 100)
-    props_add_int(props, "rescan_s", "目录重扫间隔(秒)", 10, 86400, 10)
+    props_add_int(props, "rescan_s", "目录重扫间隔(秒,防日志滚动漏跟)", 1, 86400, 1)
     props_add_text(props, "trigger_words", "触发词(逗号分隔)", TEXT_DEFAULT)
     props_add_text(props, "bubble_words", "泡泡词(逗号分隔)", TEXT_DEFAULT)
 

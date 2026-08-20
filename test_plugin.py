@@ -14,7 +14,7 @@ OBS Lua 插件 danmaku_scene_switcher.lua v2 完整测试环境
 import os, sys, json, time, shutil
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-PLUGIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "danmaku_scene_switcher.lua")
+PLUGIN = r"C:/Users/Administrator/Desktop/obs-plugin/danmaku_scene_switcher.lua"
 SRC = open(PLUGIN, encoding="utf-8").read()
 
 from lupa import LuaRuntime
@@ -439,8 +439,47 @@ g._t_clear_hold()
 g._t_reset_watch()
 g.plugin_tick()   # 重新挂监控（跳过全部历史）
 switches9 = [str(s) for s in g.calls.switches.values()]
-print(f"  [4.9] 历史不回放: 挂监控时不处理旧行, 切换={switches9} (期望=[])")
+print(f"  [4.9] 历史不回放: 挂监控时不处理旧行, 切换={switches9} (期望=[] 静默)")
 assert switches9 == [], "历史弹幕不应回放"
+
+# 4.10 半行写入不消费（写入一半无换行符的行，偏移不动；补全后正常消费）
+reset_calls()
+g._t_clear_hold()
+wp10, off10 = g._t_get_watch()
+with open(str(wp10), "ab") as f:
+    f.write("2026-08-20 12:00:00[用户发言]粉丝Z： 我想看1".encode("utf-8"))   # 半行
+g.plugin_tick()
+_, off10b = g._t_get_watch()
+g.plugin_tick()
+_, off10b2 = g._t_get_watch()
+assert off10b == off10 and off10b2 == off10, "半行不应推进偏移"
+with open(str(wp10), "ab") as f:
+    f.write("2米的泡泡珠\n".encode("utf-8"))   # 补全
+g.plugin_tick(); g.plugin_tick()
+_, off10c = g._t_get_watch()
+switches10 = [str(s) for s in g.calls.switches.values()]
+print(f"  [4.10] 半行缓冲: 半行偏移不动({off10}->{off10b2}), 补全后消费({off10c}), 切换={switches10} (期望=['12泡'])")
+assert off10c > off10b2, "补全换行符后应消费"
+assert switches10 == ["12泡"], "补全后应识别 12泡"
+
+# 4.11 日志滚动从头读（滚动窗口期写入新文件的弹幕不丢失）
+reset_calls()
+g._t_clear_hold()
+old_log = str(g._t_get_watch()[0])
+new_log2 = os.path.join(monitor_dir, "用户发言记录2026-08-22.txt")
+with open(new_log2, "w", encoding="utf-8") as f:
+    f.write("2026-08-22 08:00:00[用户发言]粉丝W： 看看8米的白水\n")   # 滚动窗口期已写入
+os.utime(old_log, (time.time()-7200, time.time()-7200))
+os.utime(new_log2, (time.time(), time.time()))
+g.state.last_rescan = 0        # 强制下次 tick 重扫
+g.plugin_tick()                # 重扫 -> 滚动 -> 从头读 -> 命令进 pending
+g.plugin_tick()                # 执行延迟切换
+wp11, off11 = g._t_get_watch()
+switches11 = [str(s) for s in g.calls.switches.values()]
+sz11 = os.path.getsize(new_log2)
+print(f"  [4.11] 滚动从头读: 监控={os.path.basename(str(wp11))}, 偏移={off11}/{sz11}, 切换={switches11} (期望=['8'])")
+assert "2026-08-22" in str(wp11) and off11 == sz11, "滚动后应从头读完新文件"
+assert switches11 == ["8"], "滚动窗口期的命令应被补处理"
 
 # ---------------- 测试5: UI 属性 ----------------
 print("\n=== 测试5: script_properties UI ===")
@@ -470,6 +509,9 @@ assert cs == "14", f"当前场景应同步为14, 实际 {cs}"
 g.state.last_status_push = 0     # 强制本次 tick 写入状态设置项
 g._t_clear_hold()
 g._t_clear_pending()
+# 写入一条新鲜的 666 弹幕作为"最新"（不被前面测试的历史缓冲挤掉）
+with open(str(g._t_get_watch()[0]), "a", encoding="utf-8") as f:
+    f.write("2026-08-22 08:05:00[用户发言]路人丁： 666\n")
 g.plugin_tick()
 html_path = os.path.join(monitor_dir, "danmaku_status.html")
 assert os.path.exists(html_path), "状态面板 HTML 未生成"
