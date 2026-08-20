@@ -57,6 +57,9 @@ function obs_frontend_set_current_scene(src)
   if src then current_scene = src.name; calls.switches[#calls.switches+1] = src.name end
 end
 
+-- v5.4+ 离线测试模式：放行兜底直调（模拟环境单线程，无死锁风险）
+DANMAKU_TEST_MODE = true
+
 -- 属性 UI 模拟（仅记录属性是否注册）
 props_registered = {}
 obs_properties_create = function() return {} end

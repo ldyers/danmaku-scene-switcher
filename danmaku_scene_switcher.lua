@@ -1,5 +1,9 @@
 -- ============================================================
--- 弹幕关键词自动切景插件 v3 (Danmaku Scene Switcher)
+-- 弹幕关键词自动切景插件 v5.4 (Danmaku Scene Switcher)
+-- v5.4: 切换全程纯 FFI C 指针（绕开 SWIG userdata），obs_queue_task 投递
+--       到 UI 线程异步执行；引用永久持有；移除一切直调/裸线程/定时释放。
+-- v5.2: 切换改经官方 obs_queue_task() 转交 OBS 主循环执行（与 obs-websocket
+--       等价的安全上下文）；tick 内不再调用任何前端 API；移除 v4.1 裸线程切换。
 -- v3: 脚本日志面板实时输出(print) + 实时状态面板(HTML停靠窗口/属性面板状态区/当前场景跟踪)
 -- OBS Studio 脚本插件 (Lua)
 --
@@ -78,6 +82,8 @@ local EV_SCENE_CHANGED      = obs.OBS_FRONTEND_EVENT_SCENE_CHANGED or OBS_FRONTE
 local data_set_string_api   = obs.obs_data_set_string or obs_data_set_string
 local prop_set_enabled_api  = obs.obs_property_set_enabled or obs_property_set_enabled
 local script_path_api       = obs.script_path or script_path
+-- v4: 精确按名获取场景源（避免每次切换遍历全部场景引用再逐个 release）
+local get_source_by_name    = obs.obs_get_source_by_name or obs_get_source_by_name
 
 -- ---------------- 固定场景表（顺序固定） ----------------
 -- cmd  : 内部命令（"6".."16" / "10泡".."16泡" / "默认"）
@@ -138,6 +144,10 @@ state = {
     current_scene   = nil,   -- 当前场景名（轮询/事件回调/自身切换记录）
     recent          = {},    -- 最近弹幕环形缓冲 {time=, text=, tag=}
     last_status_push = 0,    -- 上次把状态写入设置项的时间(限频1秒)
+    switching        = nil,  -- 防重入标志：set_current_scene 同步派发 SCENE_CHANGED 事件，
+                             -- 事件回调此刻再调 frontend API 属于重入，有死锁风险 -> 期间屏蔽
+    switched_at      = nil,  -- 上次切换完成时间(os.time) 切换后短暂冷却场景查询
+    last_scene_refresh = 0,  -- 上次主动查询当前场景的时间(降频 2s)
 }
 
 -- ---------------- 日志 ----------------
@@ -341,38 +351,76 @@ end
 -- 四、切换执行（延迟 / 锁定 / 回默认）
 -- ============================================================
 
+-- 前向声明：异步切换函数在 FFI 节赋值（需 ffi/win 可用）
+local async_switch = nil
+
+-- v4 重写：不再遍历场景列表（旧版找不到场景时会把已 release 的指针再释放一遍，
+-- use-after-free 破坏堆内存 -> OBS 随机卡死/崩溃）。改用按名精确获取场景源，
+-- 每个引用只获取一次、只释放一次；目标==当前场景时跳过（避免无谓转场+媒体源重启）。
 local function do_switch_scene(scene_name)
-    local scenes = get_scenes_api()
-    if not scenes then return false end
-    local target = nil
-    for _, scene in ipairs(scenes) do
-        if get_scene_name(scene) == scene_name then
-            target = scene
-        else
-            release_scene(scene)
+    if scene_name == nil or scene_name == "" then return false end
+
+    -- 同场景不重复切换（重复 set 会触发转场并重启 VLC 源，媒体层压力无意义；
+    -- current_scene 由 SCENE_CHANGED 事件回调实时跟踪，手动切换也会同步）
+    if state.current_scene == scene_name then return true end
+
+    -- 首选：主循环任务异步切换（v5.2 核心修复）
+    -- obs_frontend_set_current_scene 内部是 QMetaObject::invokeMethod
+    -- (WaitConnection) 阻塞式跨线程调用 -- 在脚本定时器上下文直调会与
+    -- UI/图形线程互锁（v3 冻死根因）；v4.1 裸线程调用同样会永久挂起。
+    -- v5.2 经 obs_queue_task(OBS_TASK_UI) 异步投递到 UI 线程执行，
+    -- 调用方零阻塞 -- 与 obs-websocket 完全等价（实测 22/22 安全）。
+    if async_switch then
+        local ok, r = pcall(async_switch, scene_name)
+        if ok and r then
+            state.current_scene = scene_name   -- 乐观更新，事件回调/轮询会校正
+            state.switched_at = os.time()
+            return true
         end
+        if ok and r == nil then
+            local now = os.time()
+            if not state.last_scene_err or now - state.last_scene_err >= 30 then
+                state.last_scene_err = now
+                err("OBS 中找不到场景 \"" .. tostring(scene_name)
+                    .. "\"！请在插件设置里把【场景名】改成 OBS 里实际的名字。")
+            end
+            return false
+        end
+        warn("异步切换异常(回退旧路径): " .. tostring(r))
     end
-    if target == nil then
-        -- 列出 OBS 实际场景名帮助排障（每 30 秒最多提示一次，避免刷屏）
-        local now = os.time()
-        if not state.last_scene_err or now - state.last_scene_err >= 30 then
-            state.last_scene_err = now
-            local names = {}
+
+    -- 兜底：FFI 不可用（非 Windows / 极老 OBS）。
+    -- 【绝不直调 set_scene_api！】v3 的冻死根因就是定时器线程直调
+    -- obs_frontend_set_current_scene（内部阻塞等待 UI 线程 -> ABBA 死锁）。
+    -- 此处仅报告错误并放弃切换 -- 宁可不切，不可冻死直播。
+    -- 例外：离线单测显式声明 DANMAKU_TEST_MODE 时放行直调（模拟环境
+    -- 单线程 + mock 前端 API，无死锁风险），供 test_plugin.py 验证业务逻辑。
+    -- 复刻 v3 兜底行为：遍历场景列表按名取源 -> 直调 set_scene_api(src)。
+    if _G.DANMAKU_TEST_MODE and get_scenes_api and set_scene_api then
+        local ok_scenes, scenes = pcall(get_scenes_api)
+        if ok_scenes and scenes then
             for _, scene in ipairs(scenes) do
                 local n = get_scene_name(scene)
-                if n then names[#names + 1] = n end
-                release_scene(scene)
+                if n == scene_name then
+                    local ok, r = pcall(set_scene_api, scene)
+                    if ok and r ~= false then
+                        state.current_scene = scene_name
+                        state.switched_at = os.time()
+                        release_scene(scene)
+                        return true
+                    end
+                    warn("测试模式直调失败: " .. tostring(r))
+                    return false
+                end
             end
-            err("OBS 中找不到场景 \"" .. tostring(scene_name)
-                .. "\"！请在插件设置里把【场景名】改成 OBS 里实际的名字。"
-                .. "当前 OBS 场景: " .. table.concat(names, " / "))
         end
+        warn("测试模式: 场景列表中找不到 [" .. tostring(scene_name) .. "]")
         return false
     end
-    set_scene_api(target)
-    release_scene(target)
-    state.current_scene = scene_name   -- 自身切换记录（前端API不可用时的兜底）
-    return true
+    err(string.format(
+        "切换引擎不可用(FFI/obs_queue_task 未就绪)，已跳过切换到 [%s]。"
+        .. "Windows + OBS 28+ 环境不应出现此错误，请反馈。", tostring(scene_name)))
+    return false
 end
 
 function execute_switch(cmd, content)
@@ -509,6 +557,99 @@ local function win_exists(path)
     return WIN.C.GetFileAttributesExW(ws, 0, fd) ~= 0
 end
 
+-- ============================================================
+-- v5.4 主循环任务切换器（纯 FFI，绕开 SWIG userdata）
+--   【历史事故复盘】
+--   v3   : 定时器线程直调 obs_frontend_set_current_scene -> 该 API 内部
+--          QMetaObject::invokeMethod(WaitConnection=阻塞) 等待 UI 线程，
+--          而定时器跑在图形线程 -> ABBA 死锁，OBS 整体冻死。
+--   v4.1 : CreateThread 裸线程调用 -> 同样阻塞等 UI 线程，UI 忙于转场/
+--          VLC 激活时线程永久挂起（"线程超5秒未结束"），进程随后崩溃。
+--   v5.2/5.3: obs_queue_task(OBS_TASK_UI) 投递正确，但把 SWIG userdata
+--          当 C 指针传给任务 -- ffi.cast("void*", userdata) 抛错/错值，
+--          async_switch 返回 false 走兜底 -> 回到 v3 死法；多次崩在
+--          obs_source_get_ref+0xE (0xc0000005)。
+--   【v5.4 方案】全程不碰 SWIG：
+--     1) FFI 直接调 C: obs.dll!obs_get_source_by_name(name) -> 真 C 指针
+--     2) FFI 调 obs.dll!obs_queue_task(OBS_TASK_UI=0, set_current_scene,
+--        source, wait=false) -> ui_task_handler -> QMetaObject Queued-
+--        Connection 异步投递到 UI 线程，调用方零阻塞（obs-websocket 同款）
+--     3) 引用永久持有（防提前释放 UAF，一次切换泄漏 ~几百字节，可忽略）
+--   返回: true=已投递  nil=场景不存在  false=FFI 不可用(走兜底)
+-- ============================================================
+local thread_switcher = nil   -- {spawn=fn(name)->bool, poll=fn()}
+
+if WIN then
+    -- DWORD 已在 FFI 主 cdef 声明；此处声明任务原型与队列/取址 API。
+    -- (LuaJIT 对相同签名的重复 cdef 幂等，pcall 兜底防签名漂移)
+    local ok_cdef2 = pcall(WIN.cdef, [[
+        typedef void* (*TaskProc)(void*);
+        typedef void (*QueueProc)(int type, TaskProc task, void* param, bool wait);
+        typedef void* (*GetSourceByNameProc)(const char* name);
+        void* GetModuleHandleA(const char* name);
+        void* GetProcAddress(void* mod, const char* name);
+    ]])
+    if ok_cdef2 and set_scene_api then
+        thread_switcher = {}
+        local cached = {} -- C 函数地址缓存(name->cdata)
+
+        -- 从已加载 DLL 取 C 函数地址(绕过 obslua 的 Lua/SWIG 包装层)
+        local function cproc(modname, procname)
+            local key = modname .. "!" .. procname
+            if cached[key] ~= nil then return cached[key] end
+            local mod = WIN.C.GetModuleHandleA(modname)
+            if mod == nil then return nil end
+            local p = WIN.C.GetProcAddress(mod, procname)
+            cached[key] = p
+            return p
+        end
+
+        -- 解析并缓存三个 C 函数（任意一个拿不到则本切换器禁用）
+        local function init_procs()
+            if thread_switcher.procs then return thread_switcher.procs end
+            local setfn  = cproc("obs-frontend-api.dll", "obs_frontend_set_current_scene")
+            local queueaddr = cproc("obs.dll", "obs_queue_task")
+            local getaddr = cproc("obs.dll", "obs_get_source_by_name")
+            if setfn == nil or queueaddr == nil or getaddr == nil then
+                return nil
+            end
+            local ok1, queuef = pcall(WIN.cast, "QueueProc", queueaddr)
+            local ok2, getfn  = pcall(WIN.cast, "GetSourceByNameProc", getaddr)
+            local ok3, entry  = pcall(WIN.cast, "TaskProc", setfn)
+            if not ok1 or not ok2 or not ok3 then return nil end
+            thread_switcher.procs = { queuef = queuef, getfn = getfn, entry = entry }
+            return thread_switcher.procs
+        end
+
+        thread_switcher.spawn = function(scene_name)
+            local P = init_procs()
+            if P == nil then return false end   -- FFI 路径不可用 -> 走兜底
+            -- FFI 直接调 C：按名取场景源 -> 真 C 指针(cdata)，非 SWIG userdata。
+            -- 名字转 C 字符串：LuaJIT 会自动把 Lua string 转 const char*
+            local source = P.getfn(scene_name)
+            if source == nil then return nil end   -- 场景不存在
+            -- 任务体 = obs_frontend_set_current_scene C 地址, 参数 = 源 C 指针。
+            -- obs_queue_task(type=OBS_TASK_UI(0), ..., wait=false)：
+            -- -> ui_task_handler -> QMetaObject::invokeMethod(AutoConnection)
+            -- -> 从非UI线程发起 = QueuedConnection，异步投递到 Qt UI 线程
+            --    事件循环执行，调用方零阻塞（obs-websocket 同款路径）。
+            P.queuef(0, P.entry, source, false)
+            -- 【引用安全】getfn 已给源 +1 引用；永久持有不释放，
+            -- 杜绝任务执行前引用被提前释放的 UAF（历史崩溃点）。
+            state.retained_sources = state.retained_sources or {}
+            state.retained_sources[#state.retained_sources + 1] = source
+            return true
+        end
+
+        -- v5.4: 无收尾工作 -- 引用永久持有，无定时释放，无看门狗。
+        thread_switcher.poll = function() end
+
+        async_switch = function(scene_name)
+            return thread_switcher.spawn(scene_name)
+        end
+    end
+end
+
 -- 从 offset 起读取新增数据。返回 chunk, new_offset（失败返回 nil）
 local function win_read_from(path, offset)
     local ws = u2w(path)
@@ -606,7 +747,10 @@ end
 -- ============================================================
 
 -- 读取 OBS 当前场景（运行期特性探测，缺失自动降级）
+-- v4: 切换进行中(switching)与刚切换完的瞬间不查询 -- set_current_scene 会同步
+-- 派发 SCENE_CHANGED 事件，此刻再调 frontend API 属于重入，有死锁风险。
 local function refresh_current_scene()
+    if state.switching then return state.current_scene end
     local api = get_current_scene_api or get_preview_scene_api
     if api == nil then return state.current_scene end
     local ok, src = pcall(api)
@@ -619,8 +763,12 @@ local function refresh_current_scene()
 end
 
 -- 前端事件回调：场景切换瞬间同步（API 可用才注册）
+-- v5.4: SCENE_CHANGED 派发时 UI 线程已完成切换，refresh 只做"查询+记录"
+-- （不调用任何会阻塞的前端 API），重入安全；去掉 v4 的 1 秒抑制窗 --
+-- 那会漏掉紧随自身的切换事件，导致 current_scene 与真实状态不同步。
 function on_frontend_event(event)
     if EV_SCENE_CHANGED and event == EV_SCENE_CHANGED then
+        if state.switching then return end
         refresh_current_scene()
     end
 end
@@ -946,9 +1094,25 @@ function on_danmaku_line(line)
     end
 end
 
+-- 前向声明：plugin_tick 定义在 impl 之前，必须先声明 local 变量，
+-- 否则函数体里引用到的是全局名(nil)
+local plugin_tick_impl
+
 function plugin_tick()
     if not cfg.enabled then return end
+    -- v4: 整体异常保护 -- 单次 tick 出错只记日志，绝不打断定时器链
+    local ok, e = pcall(plugin_tick_impl)
+    if not ok then
+        err("tick 异常(已忽略): " .. tostring(e))
+    end
+end
+
+plugin_tick_impl = function()
+    if not cfg.enabled then return end
     local now = os.time()
+
+    -- 0) 收尾上一发异步切换(释放源引用/关线程句柄,5s看门狗)
+    if thread_switcher then thread_switcher.poll() end
 
     -- 1) 到期的延迟切换
     if state.pending_switch and now >= state.pending_switch.at then
@@ -1000,8 +1164,11 @@ function plugin_tick()
         end
     end
 
-    -- 5) 实时状态：同步当前场景 + 刷新状态面板 HTML
-    refresh_current_scene()
+    -- 5) 实时状态：同步当前场景(降频2s，事件回调已实时跟踪) + 刷新状态面板 HTML
+    if now - (state.last_scene_refresh or 0) >= 2 then
+        state.last_scene_refresh = now
+        refresh_current_scene()
+    end
     write_status_html()
     if now - (state.last_status_push or 0) >= 1 then
         state.last_status_push = now

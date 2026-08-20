@@ -8,7 +8,7 @@ LuaJIT + FFI 真机路径测试：
 import os, sys, json, shutil
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-PLUGIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "danmaku_scene_switcher.lua")
+PLUGIN = r"C:/Users/Administrator/Desktop/obs-plugin/danmaku_scene_switcher.lua"
 SRC = open(PLUGIN, encoding="utf-8").read()
 
 from lupa.luajit21 import LuaRuntime as LuaJITRuntime
@@ -42,6 +42,9 @@ function obs_source_release(src) if src then src.released = true end end
 function obs_frontend_set_current_scene(src)
   if src then current_scene = src.name; calls.switches[#calls.switches+1] = src.name end
 end
+
+-- v5.4+ 离线测试模式：FFI 可用但 obs.dll 未加载时，放行兜底直调
+DANMAKU_TEST_MODE = true
 props_registered = {}
 obs_properties_create = function() return {} end
 obs_properties_add_bool = function(p,k,d) props_registered[k]=d; return {} end

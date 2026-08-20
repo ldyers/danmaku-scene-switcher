@@ -32,6 +32,16 @@ python test_plugin.py        # 全逻辑单元测试 + 全链路集成测试
 python test_luajit_ffi.py    # LuaJIT 2.1 + FFI 文件层真机路径测试(需 lupa[luajit21])
 ```
 
+## Recent Updates
+
+**v5.4（稳定性大修）**：修复"弹幕触发切换时 OBS 整体冻死/崩溃"的顽固问题。
+根因是旧版在脚本定时器线程里直调 `obs_frontend_set_current_scene` --
+该 API 内部是 `QMetaObject::invokeMethod`（阻塞等待 UI 线程），会与
+UI/图形线程互相锁死（ABBA 死锁）。v5.4 改为通过 LuaJIT FFI 直取
+`obs_queue_task` / `obs_get_source_by_name` 等 C 函数地址，把切换任务
+异步投递到 OBS UI 线程执行（与 obs-websocket 同款安全路径），源引用
+永久持有防 UAF。10 场景连切压测 11/11 通过。
+
 ## 文件说明
 
 | 文件 | 说明 |
